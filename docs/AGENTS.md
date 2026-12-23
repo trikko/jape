@@ -1,7 +1,7 @@
 # jape
 
 jape (Just Another Postgres Elephant) is a PostgreSQL client for the D programming
-language: a thin wrapper over libpq, imported with ImportC. Version 0.2.1.
+language: a thin wrapper over libpq, imported with ImportC. Version 0.3.0.
 
 Read the reference before writing jape code. It is two files:
 
@@ -124,5 +124,5 @@ they are missing, or use libpq directly (`import jape_pq;` exposes all of it).
 
 ## If the project uses another version
 
-This file documents 0.2.1. If `dub.selections.json` pins a different jape, check
+This file documents 0.3.0. If `dub.selections.json` pins a different jape, check
 the signatures against the html reference or the source in `source/jape.d`.

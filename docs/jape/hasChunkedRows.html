@@ -110,6 +110,10 @@ document.getElementById('symbolSearchPane').style.display = 'block';</script>
  path is simply not compiled, the symbol is never referenced, and <code class="lang-d"><span class="pln">stream</span></code>
  falls back to single-row mode on its own.
 </p>
+
+<p> On Windows the headers ship with jape and are recent: to link a libpq older
+ than 17 there, set the version <code class="lang-d"><span class="typ">JapeNoChunkedRows</span></code>.
+</p>
 </section>
 
 			</div>

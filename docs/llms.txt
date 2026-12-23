@@ -1,6 +1,6 @@
 # jape: PostgreSQL client for D
 
-jape (Just Another Postgres Elephant) is a thin, idiomatic PostgreSQL client for the D programming language. It wraps libpq, imported directly with ImportC (`libpq-fe.h`, no hand-written bindings), and turns it into D types with RAII and ranges. Version 0.2.1, MIT license.
+jape (Just Another Postgres Elephant) is a thin, idiomatic PostgreSQL client for the D programming language. It wraps libpq, imported directly with ImportC (`libpq-fe.h`, no hand-written bindings), and turns it into D types with RAII and ranges. Version 0.3.0, MIT license.
 
 - Full reference: https://trikko.github.io/jape/llms-full.txt
 - Rules for agents: https://trikko.github.io/jape/AGENTS.md (as a skill: https://trikko.github.io/jape/SKILL.md)
