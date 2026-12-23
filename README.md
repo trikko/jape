@@ -198,17 +198,23 @@ Beyond the obvious ones, these map to something D already has:
 | `json`, `jsonb` | `std.json.JSONValue`, parsed — not a string holding the text |
 | `interval` | `Duration` |
 | `time` | `TimeOfDay`, or `Duration` since midnight |
-| `date`, `timestamp`, `timestamptz` | `Date`, `SysTime` |
+| `date`, `timestamp`, `timestamptz` | `Date`, `SysTime`; `DateTime` for a `timestamp` in whole seconds |
 | any `T[]` | the matching D array, `Nullable!T[]` when elements can be null |
+| a text column | an `enum` of strings too, read and written by value |
 | `uuid` | `std.uuid.UUID` works through `to`, as does anything else `to!T` can parse |
 
-Two of them refuse rather than approximate, for the same reason `Numeric` exists:
+Some refuse rather than approximate, for the same reason `Numeric` exists:
 
 * **`interval` with months.** `1 mon` has no `Duration`: a month is 28 to 31
   days depending on which one. Read it as a string, or have the server resolve
   it against a date.
 * **`time` with a fractional second.** `TimeOfDay` has no room for it, so
   `14:30:00.5` asks you for a `Duration` instead. A whole second is fine.
+* **`DateTime`**, likewise, refuses a fraction or a time zone: read a `SysTime`.
+* **Nested arrays** are not supported, in either direction.
+
+A value that does not convert to the type you asked for is a `PgException`, with
+the original exception in `next`.
 
 ## Transactions
 

@@ -182,19 +182,22 @@ Reading (`as!T`, struct members, `scalar!T`) and binding use the text format.
 | Postgres | D | notes |
 |---|---|---|
 | `smallint`, `integer`, `bigint` | `short`, `int`, `long` | |
-| `real`, `double precision` | `float`, `double` | |
+| `real`, `double precision` | `float`, `double` | bound with the fewest digits that round-trip; `Infinity` and `NaN` included |
 | `boolean` | `bool` | |
-| `text`, `varchar`, `char` | `string` | |
+| `text`, `varchar`, `char` | `string`, `wstring`, `dstring` | an `enum` of strings is read and bound by value, any other enum by member name |
 | `numeric` | `Numeric`, or `double` | `double` is approximate |
-| `bytea` | `ubyte[]` | both directions |
+| `bytea` | `ubyte[]` | both directions; a static array such as `ubyte[32]` can be bound |
 | `json`, `jsonb` | `std.json.JSONValue` | parsed |
 | `interval` | `core.time.Duration` | an interval with months or years throws: months have no fixed length |
 | `time` | `TimeOfDay`, or `Duration` since midnight | a fractional second throws for `TimeOfDay` |
 | `date` | `std.datetime.Date` | |
 | `timestamp`, `timestamptz` | `SysTime` | bound as UTC |
-| `T[]` | D arrays | `Nullable!T[]` when elements can be NULL; nested arrays unsupported |
+| `timestamp` | `DateTime` | a fractional second or a time zone throws |
+| `T[]` | D arrays | `Nullable!T[]` when elements can be NULL; nested arrays throw, reading and binding |
 | `uuid`, others | `string`, or anything `std.conv.to` parses (`UUID`) | |
 | NULL | `Nullable!T` | |
+
+A value that does not convert to the requested type throws `PgException`; the original exception is in `next`.
 
 ## Numeric
 

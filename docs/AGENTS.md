@@ -112,7 +112,7 @@ Windows x64 is experimental and set up differently: see "Windows" in the
 | `json`, `jsonb` | `std.json.JSONValue` |
 | `interval` | `Duration` (refused if it has months) |
 | `time` | `TimeOfDay` (whole seconds) or `Duration` |
-| `date`, `timestamp`, `timestamptz` | `Date`, `SysTime` |
+| `date`, `timestamp`, `timestamptz` | `Date`, `SysTime` (`DateTime` for a `timestamp` in whole seconds) |
 | arrays | D arrays, `Nullable!T[]` for NULL elements; no nested arrays |
 | `uuid` and the rest | anything `std.conv.to` can parse, or `string` |
 

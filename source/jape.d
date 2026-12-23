@@ -219,6 +219,36 @@ private PgException errorFrom(PGconn* conn, PGresult* res)
     return e;
 }
 
+/**
+ * The exception for a result that is not a success, which it clears. A COPY in
+ * the wrong place has already switched the connection into a data channel; left
+ * there, every later call fails, so it is closed first.
+ */
+private PgException failureFrom(PGconn* conn, PGresult* res)
+{
+    switch (PQresultStatus(res))
+    {
+        case PGRES_COPY_IN, PGRES_COPY_BOTH:
+            PQclear(res);
+            PQputCopyEnd(conn, "COPY ... FROM STDIN is only supported through copyIn");
+            drainResults(conn);
+            return new PgException("COPY ... FROM STDIN cannot run here: use copyIn");
+
+        case PGRES_COPY_OUT:
+            PQclear(res);
+            drainCopyOut(conn);
+            drainResults(conn);
+            return new PgException("COPY ... TO STDOUT cannot run here: use copyOut");
+
+        case PGRES_EMPTY_QUERY:
+            PQclear(res);
+            return new PgException("empty statement: there was nothing to run");
+
+        default:
+            return errorFrom(conn, res);
+    }
+}
+
 /// Throws unless the result is a success. Consumes (PQclear) a failed result.
 private void checkResult(PGconn* conn, PGresult* res)
 {
@@ -231,27 +261,8 @@ private void checkResult(PGconn* conn, PGresult* res)
         case PGRES_COMMAND_OK, PGRES_TUPLES_OK, PGRES_SINGLE_TUPLE:
             return;
 
-        // A COPY that reaches exec has already switched the connection into a
-        // data channel; left there, every later call fails. Close it first.
-        case PGRES_COPY_IN, PGRES_COPY_BOTH:
-            PQclear(res);
-            PQputCopyEnd(conn, "COPY ... FROM STDIN is not supported through exec");
-            drainResults(conn);
-            throw new PgException("COPY ... FROM STDIN cannot run through exec: use copyIn");
-
-        case PGRES_COPY_OUT:
-            PQclear(res);
-            char* chunk;
-            while (PQgetCopyData(conn, &chunk, 0) > 0) PQfreemem(chunk);
-            drainResults(conn);
-            throw new PgException("COPY ... TO STDOUT cannot run through exec: use copyOut");
-
-        case PGRES_EMPTY_QUERY:
-            PQclear(res);
-            throw new PgException("empty statement: there was nothing to run");
-
         default:
-            throw errorFrom(conn, res);
+            throw failureFrom(conn, res);
     }
 }
 
@@ -313,10 +324,36 @@ struct Field
 
 private T fromText(T)(const(char)[] s)
 {
+    try return convertText!T(s);
+    catch (PgException e) throw e;
+    catch (Exception e)
+    {
+        // enough of the value to recognise it, cut between two characters
+        size_t shown = s.length <= 80 ? s.length : 80;
+        while (shown > 0 && shown < s.length && (s[shown] & 0xC0) == 0x80) --shown;
+
+        auto failure = new PgException("cannot read '" ~ s[0 .. shown].idup
+            ~ (shown < s.length ? "…" : "") ~ "' as " ~ T.stringof ~ ": " ~ e.msg);
+        failure.next = e;
+        throw failure;
+    }
+}
+
+private T convertText(T)(const(char)[] s)
+{
     static if (is(T == string))          return s.idup;
+    else static if (is(T == enum) && isSomeString!(OriginalType!T))
+    {
+        // by value, the way it is bound: `to` would look for the member's name
+        immutable text = s.to!(OriginalType!T);
+        foreach (member; EnumMembers!T)
+            if (member == text) return member;
+        throw new PgException("'" ~ s.idup ~ "' is not a value of " ~ T.stringof);
+    }
     else static if (is(T == bool))       return s == "t" || s == "true" || s == "1";
     else static if (is(T == Date))       return Date.fromISOExtString(s);
     else static if (is(T == SysTime))    return parseTimestamp(s);
+    else static if (is(T == DateTime))   return parseDateTime(s);
     else static if (is(T == Numeric))    return Numeric.parse(s);
     else static if (is(T == JSONValue))  return parseJSON(s);
     else static if (is(T == TimeOfDay))  return parseTimeOfDay(s);
@@ -342,6 +379,12 @@ private T fromText(T)(const(char)[] s)
             }
         }
         return result;
+    }
+    else static if (isFloatingPoint!T && !is(T == enum))
+    {
+        if (s == "Infinity")  return T.infinity;       // `to` only knows "inf"
+        if (s == "-Infinity") return -T.infinity;
+        return s.to!T;
     }
     else                                 return s.to!T;
 }
@@ -687,6 +730,26 @@ private TimeOfDay parseTimeOfDay(const(char)[] source)
     return clock;
 }
 
+private DateTime parseDateTime(const(char)[] source)
+{
+    auto text = source.strip;
+    auto space = text.indexOf(' ');
+    pgEnforce(space > 0, "'" ~ source.idup ~ "' is not a timestamp DateTime can hold");
+
+    auto clock = text[space + 1 .. $];
+    pgEnforce(!clock.canFind('+') && !clock.canFind('-'),
+              "timestamp '" ~ source.idup ~ "' has a time zone, which DateTime cannot hold: "
+              ~ "read it as a SysTime instead");
+
+    // as for TimeOfDay, a real fraction is not dropped silently
+    auto parts = clock.split('.');
+    pgEnforce(parts.length < 2 || parts[1].all!(c => c == '0'),
+              "timestamp '" ~ source.idup ~ "' has a fractional second, which DateTime "
+              ~ "cannot hold: read it as a SysTime instead");
+
+    return DateTime.fromISOExtString(text[0 .. space] ~ "T" ~ parts[0]);
+}
+
 private string intervalLiteral(Duration d)
 {
     // Total microseconds is exact for a Duration and unambiguous for Postgres.
@@ -774,13 +837,20 @@ private string arrayLiteral(T)(T items)
     auto app = appender!string();
     app ~= '{';
 
+    alias E = Unqual!(ElementType!T);
+    static if (isInstanceOf!(Nullable, E)) alias Item = Unqual!(TemplateArgsOf!E[0]);
+    else                                   alias Item = E;
+    static if (isArray!Item && !isSomeString!Item && !is(Item : const(char)[])
+               && !is(Item : const(ubyte)[]))
+        throw new PgException("nested arrays are not supported");
+    else
     foreach (i, item; items)
     {
         if (i) app ~= ',';
 
         static if (is(typeof(item) == typeof(null)))
             app ~= "NULL";
-        else static if (isInstanceOf!(Nullable, typeof(item)))
+        else static if (isInstanceOf!(Nullable, Unqual!(typeof(item))))
         {
             if (item.isNull) app ~= "NULL";
             else app ~= quoteElement(toText(item.get));
@@ -875,6 +945,12 @@ private SysTime parseTimestamp(const(char)[] source)
             auto width = t.length - i;           // "+02" → 3, "+0200" → 5
             if (width == 3)      t ~= ":00";
             else if (width == 5) t = t[0 .. i + 3] ~ ":" ~ t[i + 3 .. $];
+            else if (width == 9)                 // "+00:49:56": before standard time
+            {
+                // SysTime wants whole minutes, so apply the offset here
+                auto offset = parseClock(t[i .. $], source);
+                return SysTime.fromISOExtString(t[0 .. i] ~ "Z") - offset;
+            }
             break;
         }
     }
@@ -1342,9 +1418,15 @@ unittest
 
 private string toText(T)(T value)
 {
-    static if (is(T : const(char)[]))    return value.idup;
+    static if (isStaticArray!T)          return toText(value[]);
+    else static if (!is(T == Unqual!T))  return toText(cast(Unqual!T) value);   // only read here
+    else static if (is(T : const(char)[])) return value.idup;
+    else static if (is(T == enum))       return value.to!string;
+    else static if (isSomeString!T)      return value.to!string;          // wstring, dstring
+    else static if (isFloatingPoint!T)   return floatLiteral(value);
     else static if (is(T == bool))       return value ? "t" : "f";
     else static if (is(T == Date))       return value.toISOExtString;
+    else static if (is(T == DateTime))   return value.toISOExtString;
     else static if (is(T == SysTime))    return value.toUTC.toISOExtString;   // "…Z": no session-zone guessing
     else static if (is(T == Numeric))    return value.toString;
     else static if (is(T == JSONValue))  return value.toString;
@@ -1354,6 +1436,27 @@ private string toText(T)(T value)
                                          return byteaLiteral(value);
     else static if (isArray!T)           return arrayLiteral(value);
     else                                 return value.to!string;
+}
+
+/// The fewest digits that read back as the same value: 0.1, not 0.10000000000000001.
+private string floatLiteral(T)(T value)
+{
+    import core.stdc.stdlib : strtod, strtof;
+
+    if (value != value)      return "NaN";
+    if (value == T.infinity) return "Infinity";
+    if (value == -T.infinity) return "-Infinity";
+
+    static if (is(Unqual!T == float) || is(Unqual!T == double))
+        foreach (digits; T.dig .. T.dig + 2)
+        {
+            auto text = format!"%.*g"(digits, value);
+            static if (is(Unqual!T == float)) immutable back = strtof(text.toStringz, null);
+            else                              immutable back = strtod(text.toStringz, null);
+            if (back == value) return text;
+        }
+    // always enough: 9 digits for a float, 17 for a double, 21 for an 80-bit real
+    return format!"%.*g"(cast(int)(T.mant_dig * 30_103L / 100_000 + 2), value);
 }
 
 /**
@@ -1421,7 +1524,7 @@ struct Query
             nulls[slot] = true;
             values[slot] = null;
         }
-        else static if (isInstanceOf!(Nullable, T))
+        else static if (isInstanceOf!(Nullable, Unqual!T))
         {
             if (value.isNull) { nulls[slot] = true; values[slot] = null; }
             else              { nulls[slot] = false; values[slot] = parameterText(value.get); }
@@ -1557,9 +1660,7 @@ struct Query
             throw new PgException("could not enable " ~ (chunked ? "chunked-rows" : "single-row")
                                   ~ " mode: " ~ msg);
         }
-        conn.busy = true;
-
-        return RowStream!T(conn);
+        return RowStream!T(conn, conn.begin());
     }
 }
 
@@ -1568,6 +1669,7 @@ struct Query
 private struct StreamState(T)
 {
     Connection* conn;
+    ulong ticket;       // what the connection knows this stream by
     ResultRef current;  // ref-counted, so rows handed out can outlive the chunk
     int rowIndex;       // position inside the current chunk
     int rowCount;       // rows the current chunk holds (always 1 in single-row mode)
@@ -1580,7 +1682,7 @@ private struct StreamState(T)
 
     @disable this(this);
 
-    this(Connection* conn) { this.conn = conn; }
+    this(Connection* conn, ulong ticket) { this.conn = conn; this.ticket = ticket; }
 
     ~this() { drain(); }
 
@@ -1588,12 +1690,7 @@ private struct StreamState(T)
     void drain()
     {
         current = ResultRef.init;
-        if (conn !is null && conn.busy)
-        {
-            PGresult* res;
-            while ((res = PQgetResult(conn.handle)) !is null) PQclear(res);
-            conn.busy = false;
-        }
+        if (conn !is null && conn.heldBy(ticket)) conn.release();
     }
 }
 
@@ -1612,9 +1709,9 @@ struct RowStream(T)
 {
     private RefCounted!(StreamState!T, RefCountedAutoInitialize.no) state;
 
-    private this(Connection* conn)
+    private this(Connection* conn, ulong ticket)
     {
-        state = RefCounted!(StreamState!T, RefCountedAutoInitialize.no)(conn);
+        state = RefCounted!(StreamState!T, RefCountedAutoInitialize.no)(conn, ticket);
         advance();
     }
 
@@ -1651,9 +1748,9 @@ struct RowStream(T)
 
         s.current = ResultRef.init;
 
-        // Once finished, the connection may already be running something
-        // else: its results are not ours to read.
-        if (s.done && !s.conn.busy) return;
+        // The connection may already be running something else, whose results
+        // are not ours to read.
+        if (!s.conn.heldBy(s.ticket)) { interrupted(s.done); return; }
 
         auto res = PQgetResult(s.conn.handle);
         if (res is null) { s.conn.busy = false; s.done = true; return; }
@@ -1669,7 +1766,7 @@ struct RowStream(T)
         if (!carriesRows && status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK)
         {
             s.done = true;
-            auto e = errorFrom(s.conn.handle, res);   // clears res
+            auto e = failureFrom(s.conn.handle, res);   // clears res
             s.drain();
             throw e;
         }
@@ -1710,6 +1807,7 @@ struct RowStream(T)
 struct CopyIn
 {
     private Connection* conn;
+    private ulong ticket;       // as in StreamState
     private bool settled;
 
     @disable this(this);
@@ -1729,13 +1827,13 @@ struct CopyIn
                 throw new PgException("that is not a COPY ... FROM STDIN: a COPY from "
                     ~ "a server-side file is an ordinary statement, run it with exec");
             }
-            throw errorFrom(conn.handle, res);
+            throw failureFrom(conn.handle, res);
         }
         PQclear(res);
-        conn.busy = true;
+        ticket = conn.begin();
     }
 
-    ~this() { if (!settled) cast(void) collectException(abort("dropped without commit")); }
+    ~this() { if (!settled && conn !is null) cast(void) collectException(abort("dropped without commit")); }
 
     /// One row, tab-separated and escaped for you. `null` and an empty Nullable become NULL.
     void writeRow(Args...)(Args values)
@@ -1747,7 +1845,7 @@ struct CopyIn
 
             static if (is(typeof(value) == typeof(null)))
                 line ~= `\N`;
-            else static if (isInstanceOf!(Nullable, typeof(value)))
+            else static if (isInstanceOf!(Nullable, Unqual!(typeof(value))))
             {
                 if (value.isNull) line ~= `\N`;
                 else line ~= escapeCopy(toText(value.get));
@@ -1761,7 +1859,8 @@ struct CopyIn
     /// Raw bytes, for when you format the rows yourself or use `with (format csv)`.
     void write(const(char)[] data)
     {
-        pgEnforce(!settled, "this copy is already finished");
+        pgEnforce(conn !is null && !settled, "this copy is already finished, or never started");
+        if (!conn.heldBy(ticket)) { settled = true; interruptedCopy(); }
         if (data.length == 0) return;
         pgEnforce(PQputCopyData(conn.handle, data.ptr, cast(int) data.length) == 1,
                   "COPY failed while sending: " ~ lastError(conn.handle));
@@ -1770,14 +1869,14 @@ struct CopyIn
     /// Ends the copy and returns how many rows the server took.
     long commit()
     {
-        pgEnforce(!settled, "this copy is already finished");
+        pgEnforce(conn !is null && !settled, "this copy is already finished, or never started");
         settled = true;
+        if (!conn.heldBy(ticket)) interruptedCopy();
 
         if (PQputCopyEnd(conn.handle, null) != 1)
         {
             auto msg = lastError(conn.handle);
-            conn.busy = false;
-            drainResults(conn.handle);
+            conn.release();
             throw new PgException("COPY failed while finishing: " ~ msg);
         }
 
@@ -1787,9 +1886,8 @@ struct CopyIn
         {
             if (PQresultStatus(res) != PGRES_COMMAND_OK)
             {
-                conn.busy = false;
                 auto failure = errorFrom(conn.handle, res);   // clears res
-                drainResults(conn.handle);
+                conn.release();
                 throw failure;
             }
             auto taken = PQcmdTuples(res).fromStringz;
@@ -1797,20 +1895,25 @@ struct CopyIn
             PQclear(res);
         }
 
-        conn.busy = false;
-        drainResults(conn.handle);
+        conn.release();
         return rows;
+    }
+
+    private static void interruptedCopy()
+    {
+        throw new PgException("interrupted: the connection was reset, or its transaction "
+                              ~ "rolled back, before the copy was committed");
     }
 
     /// Throws the copy away. The server writes nothing.
     void abort(string why = "aborted by the client")
     {
-        if (settled) return;
+        if (settled || conn is null) return;
         settled = true;
+        if (!conn.heldBy(ticket)) return;           // already closed by a reset or a rollback
 
         PQputCopyEnd(conn.handle, why.toStringz);   // a non-null message fails it
-        conn.busy = false;
-        drainResults(conn.handle);                  // the failure result, discarded
+        conn.release();                             // the failure result, discarded
     }
 }
 
@@ -1824,7 +1927,23 @@ bool isRetryable(string sqlstate)
 private void drainResults(PGconn* handle)
 {
     PGresult* res;
-    while ((res = PQgetResult(handle)) !is null) PQclear(res);
+    while ((res = PQgetResult(handle)) !is null)
+    {
+        immutable status = PQresultStatus(res);
+        PQclear(res);
+
+        // In the middle of a COPY, PQgetResult hands back the same status for
+        // ever: the data channel has to be closed first.
+        if (status == PGRES_COPY_OUT) drainCopyOut(handle);
+        else if (status == PGRES_COPY_IN || status == PGRES_COPY_BOTH)
+            if (PQputCopyEnd(handle, "abandoned by the client") != 1) return;
+    }
+}
+
+private void drainCopyOut(PGconn* handle)
+{
+    char* chunk;
+    while (PQgetCopyData(handle, &chunk, 0) > 0) PQfreemem(chunk);
 }
 
 /// Text-format COPY escapes exactly these.
@@ -1854,9 +1973,20 @@ unittest
     assert(escapeCopy(`a\b`) == `a\\b`);
 }
 
+/// For a range that no longer holds the connection: fine if it had finished,
+/// but one that was cut short must not look merely shorter.
+private void interrupted(ref bool done)
+{
+    if (done) return;
+    done = true;
+    throw new PgException("interrupted: the connection was reset, or its transaction "
+                          ~ "rolled back, before every row was read");
+}
+
 private struct CopyOutState
 {
     Connection* conn;
+    ulong ticket;       // as in StreamState
     char* buffer;
 
     // Shared by every copy of the range, as in StreamState.
@@ -1865,7 +1995,7 @@ private struct CopyOutState
 
     @disable this(this);
 
-    this(Connection* conn) { this.conn = conn; }
+    this(Connection* conn, ulong ticket) { this.conn = conn; this.ticket = ticket; }
     ~this() { finish(); }
 
     void release() { if (buffer) { PQfreemem(buffer); buffer = null; line = null; } }
@@ -1873,22 +2003,10 @@ private struct CopyOutState
     void finish()
     {
         release();
-        if (conn is null || !conn.busy) return;
-
-        // An early break leaves the connection mid-copy, and while it is there
-        // PQgetResult keeps handing back PGRES_COPY_OUT for ever. The rest of
-        // the data has to come off the wire first.
-        char* chunk;
-        while (PQgetCopyData(conn.handle, &chunk, 0) > 0)
-            PQfreemem(chunk);
-
-        // The result that closes the copy carries any error the server hit. A
-        // destructor must not throw, so one found here is dropped; one found
-        // during iteration is thrown by advance().
-        auto res = PQgetResult(conn.handle);
-        if (res !is null) PQclear(res);
-        drainResults(conn.handle);
-        conn.busy = false;
+        // An early break leaves the connection mid-copy: the rest of the data
+        // comes off the wire here. A destructor must not throw, so an error
+        // found on the way is dropped; advance() is the one that reports them.
+        if (conn !is null && conn.heldBy(ticket)) conn.release();
     }
 }
 
@@ -1903,9 +2021,9 @@ struct CopyOut
 {
     private RefCounted!(CopyOutState, RefCountedAutoInitialize.no) state;
 
-    private this(Connection* conn)
+    private this(Connection* conn, ulong ticket)
     {
-        state = RefCounted!(CopyOutState, RefCountedAutoInitialize.no)(conn);
+        state = RefCounted!(CopyOutState, RefCountedAutoInitialize.no)(conn, ticket);
         advance();
     }
 
@@ -1925,8 +2043,8 @@ struct CopyOut
         auto s = &state.refCountedPayload();
         s.release();
 
-        // Finished: the connection may already be doing something else.
-        if (s.done && !s.conn.busy) return;
+        // The connection may already be doing something else.
+        if (!s.conn.heldBy(s.ticket)) { interrupted(s.done); return; }
 
         char* buffer;
         immutable n = PQgetCopyData(s.conn.handle, &buffer, 0);
@@ -1940,13 +2058,22 @@ struct CopyOut
         }
 
         s.done = true;
-        if (n == -2)                       // -2 is a failure, -1 the clean end
+        PgException failure;
+        if (n == -2) failure = new PgException("COPY failed while reading: " ~ lastError(s.conn.handle));
+
+        // -1 only means there is no more data. Whether that is because the copy
+        // is complete or because the server gave up is in the result that follows.
+        if (auto res = PQgetResult(s.conn.handle))
         {
-            auto msg = lastError(s.conn.handle);
-            s.finish();
-            throw new PgException("COPY failed while reading: " ~ msg);
+            if (PQresultStatus(res) == PGRES_COMMAND_OK) PQclear(res);
+            else
+            {
+                auto e = errorFrom(s.conn.handle, res);   // clears res
+                if (failure is null || e.sqlstate.length) failure = e;
+            }
         }
         s.finish();
+        if (failure !is null) throw failure;
     }
 }
 
@@ -1996,7 +2123,7 @@ struct Transaction
         // A destructor must not throw while another exception is unwinding,
         // so a failure here is swallowed on purpose.
         if (!settled && conn !is null)
-            cast(void) collectException(conn.execScript("rollback"));
+            cast(void) collectException(conn.undo("rollback"));
     }
 
     /**
@@ -2005,6 +2132,9 @@ struct Transaction
      */
     void commit()
     {
+        // When the COMMIT itself fails the transaction is over all the same.
+        scope(failure) if (PQtransactionStatus(conn.handle) == PQTRANS_IDLE) settled = true;
+
         immutable tag = conn.execStatus("commit");
         settled = true;
 
@@ -2045,7 +2175,7 @@ struct Savepoint
     ~this()
     {
         if (!settled && conn !is null)
-            cast(void) collectException(conn.execScript("rollback to savepoint " ~ name));
+            cast(void) collectException(conn.undo("rollback to savepoint " ~ name));
     }
 
     /// Keeps what was done since the savepoint, as part of the transaction.
@@ -2142,7 +2272,8 @@ private extern(C) void noticeTrampoline(void* arg, const(char)* message) nothrow
 struct Connection
 {
     private PGconn* handle;
-    private bool busy;      // true while a stream is in flight
+    private bool busy;      // true while a stream or a COPY is in flight
+    private ulong holder;   // the ticket of that stream or COPY
     private PreparedInfo[string] statements;
     private NoticeSink notices;
 
@@ -2194,6 +2325,33 @@ struct Connection
     {
         pgEnforce(!busy, "the connection is busy with a stream or a COPY in progress: "
                          ~ "consume it, or let it go out of scope, first");
+    }
+
+    /// Marks the connection as taken. The ticket tells the stream or COPY that
+    /// took it from the ones before and after: only the holder may read from it.
+    private ulong begin()
+    {
+        // Not a member: a Connection assigned over another would start again
+        // from the numbers the streams of the old one still have.
+        static ulong lastTicket;
+        busy = true;
+        return holder = ++lastTicket;
+    }
+
+    private bool heldBy(ulong ticket) const { return busy && ticket == holder; }
+
+    /// Reads off whatever is in flight: until then the connection is unusable.
+    private void release() { drainResults(handle); busy = false; }
+
+    /**
+     * For the destructors of Transaction and Savepoint. A stream still open
+     * would have the rollback refused, and the work left in place: it goes
+     * first. With no transaction left there is nothing to undo.
+     */
+    private void undo(string statement)
+    {
+        if (busy) release();
+        if (PQtransactionStatus(handle) != PQTRANS_IDLE) execScript(statement);
     }
 
     /// The server version as a number: 160004 for 16.4.
@@ -2345,12 +2503,11 @@ struct Connection
                 throw new PgException("that is not a COPY ... TO STDOUT: a COPY to "
                     ~ "a server-side file is an ordinary statement, run it with exec");
             }
-            throw errorFrom(handle, res);
+            throw failureFrom(handle, res);
         }
         PQclear(res);
-        busy = true;
 
-        return CopyOut(&this);
+        return CopyOut(&this, begin());
     }
 
     /// Begins a transaction, rolled back at the end of the scope unless committed.
@@ -2381,6 +2538,8 @@ struct Connection
         import std.random : uniform;
 
         alias Result = ReturnType!Work;
+
+        pgEnforce(attempts >= 1, "transact: attempts must be at least 1");
 
         foreach (attempt; 0 .. attempts)
         {
@@ -2695,4 +2854,338 @@ unittest
     assert(collectException!PgException(q.bind(1, "a\0b")) !is null);
     assert(collectException!PgException(q.bind(1, ["ok", "a\0b"])) !is null);
     assert(collectException!PgException(q.bind(1, cast(ubyte[]) [0x61, 0x00, 0x62])) is null);
+}
+
+// ───────────────────────────────────────────────────────────── regressions ──
+//
+// One test per bug, named after it.
+
+@("floating point values are bound with all their digits")
+unittest
+{
+    import std.math : nextUp;
+
+    // to!string stops at six digits
+    assert(toText(3.141592653589793) == "3.141592653589793");
+    assert(toText(123456789.0) == "123456789");
+    assert(toText(16_777_215f) == "16777215");
+    assert(toText([0.123456789]) == "{0.123456789}");
+
+    // and no digit more than it takes: this may be going into a numeric column
+    assert(toText(0.1) == "0.1");
+    assert(toText(0.1f) == "0.1");
+    assert(toText(0.5L) == "0.5");
+    assert(toText(0.30000000000000004) == "0.30000000000000004");
+
+    assert(toText(double.nan) == "NaN");
+    assert(toText(double.infinity) == "Infinity");
+    assert(toText(-double.infinity) == "-Infinity");
+
+    if (testConninfo is null) return;
+    auto c = Connection(testConninfo);
+    foreach (d; [3.141592653589793, 0.1 + 0.2, 123456789.0, -1e-300, 1.0.nextUp,
+                 double.max, double.min_normal, -0.0])
+        assert(c.scalar!bool("select $1::float8 = $2::float8", d, "%.17g".format(d)), toText(d));
+
+    c.execScript("create temporary table copy_floats (d float8)");
+    auto copy = c.copyIn("copy copy_floats from stdin");
+    copy.writeRow(3.141592653589793);
+    copy.commit();
+    assert(c.scalar("select d::text from copy_floats") == "3.141592653589793");
+}
+
+@("infinite floating point values can be read")
+unittest
+{
+    import std.math : isNaN;
+    assert(fromText!double("Infinity") == double.infinity);
+    assert(fromText!double("-Infinity") == -double.infinity);
+    assert(fromText!float("-Infinity") == -float.infinity);
+    assert(fromText!double("NaN").isNaN);
+    assert(fromText!(double[])("{1.5,Infinity}") == [1.5, double.infinity]);
+}
+
+@("a finished stream does not drain the one that follows it")
+unittest
+{
+    if (testConninfo is null) return;
+    auto c = Connection(testConninfo);
+
+    auto s = c.stream("select generate_series(1, 3)");
+    foreach (row; s) {}
+    s = c.stream("select generate_series(1, 5)");     // destroys the finished one
+    assert(s.map!(r => r[0].as!int).equal([1, 2, 3, 4, 5]));
+
+    auto o = c.copyOut("copy (select generate_series(1, 3)) to stdout");
+    foreach (line; o) {}
+    o = c.copyOut("copy (select generate_series(1, 5)) to stdout");
+    assert(o.map!(l => l.strip.to!int).equal([1, 2, 3, 4, 5]));
+}
+
+@("a stream cut short by reset says so")
+unittest
+{
+    if (testConninfo is null) return;
+    auto c = Connection(testConninfo);
+
+    auto s = c.stream("select generate_series(1, 3)");
+    c.reset();
+    auto other = c.stream("select generate_series(1, 5)");
+    assert(collectException!PgException(s.popFront()) !is null);
+    assert(s.empty);
+    assert(other.map!(r => r[0].as!int).equal([1, 2, 3, 4, 5]));
+
+    // nor does a stream of the old connection touch the new one
+    auto old = c.stream("select generate_series(1, 3)");
+    c = Connection(testConninfo);
+    auto fresh = c.stream("select generate_series(1, 5)");
+    old = RowStream!Row.init;
+    assert(fresh.map!(r => r[0].as!int).equal([1, 2, 3, 4, 5]));
+}
+
+@("copyOut reports a server error that comes halfway")
+unittest
+{
+    if (testConninfo is null) return;
+    auto c = Connection(testConninfo);
+
+    int lines;
+    PgException e;
+    try
+        foreach (line; c.copyOut("copy (select 1 / (5000 - n) from generate_series(1, 10000) n) to stdout"))
+            ++lines;
+    catch (PgException thrown) e = thrown;
+
+    assert(lines == 4999, lines.to!string);
+    assert(e !is null, "a truncated COPY looked complete");
+    assert(e.sqlstate == "22012", e.full);
+    assert(c.scalar!int("select 1") == 1);
+}
+
+@("static arrays are bound like dynamic ones")
+unittest
+{
+    immutable ubyte[4] hash = [0xde, 0xad, 0xbe, 0xef];
+    assert(toText(hash) == `\xdeadbeef`);
+    int[3] numbers = [1, 2, 3];
+    assert(toText(numbers) == "{1,2,3}");
+    char[2] letters = "ab";
+    assert(toText(letters) == "ab");
+
+    if (testConninfo is null) return;
+    auto c = Connection(testConninfo);
+    assert(c.scalar!(ubyte[])("select $1::bytea", hash) == hash[]);
+}
+
+@("COPY through stream is refused, and does not hang")
+unittest
+{
+    if (testConninfo is null) return;
+    auto c = Connection(testConninfo);
+    c.execScript("create temporary table copy_stream (n int)");
+
+    auto e = collectException!PgException(c.stream("copy pg_class to stdout"));
+    assert(e !is null && e.msg.canFind("copyOut"), e is null ? "no exception" : e.msg);
+    assert(c.scalar!int("select 1") == 1);
+
+    e = collectException!PgException(c.stream("copy copy_stream from stdin"));
+    assert(e !is null && e.msg.canFind("copyIn"), e is null ? "no exception" : e.msg);
+    assert(c.scalar!int("select 2") == 2);
+
+    e = collectException!PgException(c.stream(""));
+    assert(e !is null && e.msg.canFind("empty"), e is null ? "no exception" : e.msg);
+}
+
+@("copyIn and copyOut the wrong way round leave the connection usable")
+unittest
+{
+    if (testConninfo is null) return;
+    auto c = Connection(testConninfo);
+    c.execScript("create temporary table copy_swap (n int)");
+
+    auto e = collectException!PgException(c.copyIn("copy pg_class to stdout"));
+    assert(e !is null && e.msg.canFind("copyOut"), e is null ? "no exception" : e.msg);
+    assert(c.stream("select 1").front[0].as!int == 1);
+
+    e = collectException!PgException(c.copyOut("copy copy_swap from stdin"));
+    assert(e !is null && e.msg.canFind("copyIn"), e is null ? "no exception" : e.msg);
+    assert(c.stream("select 2").front[0].as!int == 2);
+}
+
+@("a CopyIn that was never started can be destroyed")
+unittest
+{
+    { CopyIn nothing; }
+    CopyIn unused;
+    assert(collectException!PgException(unused.write("x")) !is null);
+    assert(collectException!PgException(unused.commit()) !is null);
+}
+
+@("a transaction rolls back even with a stream still open")
+unittest
+{
+    if (testConninfo is null) return;
+    auto c = Connection(testConninfo);
+    c.execScript("create temporary table open_stream (n int)");
+
+    RowStream!Row s;
+    {
+        auto tx = c.transaction();
+        c.exec("insert into open_stream values (1)");
+        s = c.stream("select generate_series(1, 3)");
+    }
+    assert(PQtransactionStatus(c.handle) == PQTRANS_IDLE, "the transaction is still open");
+    assert(c.scalar!int("select count(*)::int from open_stream") == 0);
+    assert(collectException!PgException(s.popFront()) !is null, "the stream just looked shorter");
+
+    // the same for a savepoint, with a COPY in the way
+    {
+        auto tx = c.transaction();
+        CopyOut o;
+        {
+            auto sp = tx.savepoint();
+            c.exec("insert into open_stream values (2)");
+            o = c.copyOut("copy (select generate_series(1, 3)) to stdout");
+        }
+        assert(c.scalar!int("select count(*)::int from open_stream") == 0);
+        tx.commit();
+    }
+}
+
+@("a failed commit is not followed by a pointless rollback")
+unittest
+{
+    if (testConninfo is null) return;
+    auto c = Connection(testConninfo);
+    string[] heard;
+    c.onNotice((m) { heard ~= m; });
+    c.execScript("create temporary table deferred (n int unique deferrable initially deferred)");
+    {
+        auto tx = c.transaction();
+        c.exec("insert into deferred values (1), (1)");
+        auto e = collectException!PgException(tx.commit());
+        assert(e !is null && e.sqlstate == "23505");
+    }
+    assert(heard.length == 0, heard.join("; "));
+    assert(c.scalar!int("select count(*)::int from deferred") == 0);
+}
+
+@("transact refuses to make no attempt at all")
+unittest
+{
+    if (testConninfo is null) return;
+    auto c = Connection(testConninfo);
+    Throwable t;
+    try c.transact({}, Isolation.serializable, Access.readWrite, 0);
+    catch (Throwable thrown) t = thrown;
+    assert(cast(PgException) t !is null, "not a PgException");
+}
+
+@("wstring and dstring are text, not arrays")
+unittest
+{
+    assert(toText("perché"w) == "perché");
+    assert(toText("perché"d) == "perché");
+    assert(toText(["a"w, "b c"w]) == `{a,"b c"}`);
+    assert(fromText!wstring("perché") == "perché"w);
+}
+
+@("an enum of strings goes out and comes back by value")
+unittest
+{
+    enum Role : string { admin = "ADMIN", guest = "GUEST" }
+    assert(toText(Role.admin) == "ADMIN");
+    assert(fromText!Role("ADMIN") == Role.admin);
+    assert(fromText!(Role[])("{GUEST,ADMIN}") == [Role.guest, Role.admin]);
+    assert(collectException!PgException(fromText!Role("nobody")) !is null);
+
+    // the others go by name, as before
+    enum Level { low, high }
+    assert(toText(Level.high) == "high");
+    assert(fromText!Level("high") == Level.high);
+}
+
+@("nested arrays are refused, not flattened into text")
+unittest
+{
+    assert(collectException!PgException(toText([["a", "b"], ["c"]])) !is null);
+    assert(collectException!PgException(toText([[1, 2], [3, 4]])) !is null);
+
+    // arrays of text and of bytea are not nested
+    assert(toText(["ab", "c"]) == "{ab,c}");
+    assert(toText([cast(ubyte[]) [0xab], cast(ubyte[]) [0xcd]]) == `{"\\xab","\\xcd"}`);
+}
+
+@("DateTime can be read as well as bound")
+unittest
+{
+    immutable when = DateTime(2026, 1, 2, 3, 4, 5);
+    assert(toText(when) == "2026-01-02T03:04:05");
+    static if (__traits(compiles, fromText!DateTime("")))
+    {
+        assert(fromText!DateTime("2026-01-02 03:04:05") == when);
+        assert(fromText!DateTime("2026-01-02 03:04:05.000") == when);
+        // what it cannot hold is refused: a fraction, an offset, no date at all
+        foreach (bad; ["2026-01-02 03:04:05.5", "2026-01-02 03:04:05+02",
+                       "2026-01-02 03:04:05-03:30", "infinity"])
+            assert(collectException!PgException(fromText!DateTime(bad)) !is null, bad);
+    }
+    else assert(false, "DateTime cannot be read");
+}
+
+@("a value that does not convert is a PgException")
+unittest
+{
+    void refused(T)(string text)
+    {
+        Exception e = collectException(fromText!T(text));
+        assert(cast(PgException) e !is null, T.stringof ~ ": " ~ (e is null ? "no exception" : typeid(e).name));
+        assert(e.msg.canFind(T.stringof), e.msg);
+        assert(e.next !is null);          // the original is still there
+    }
+    refused!int("x");
+    refused!int("99999999999");
+    refused!double("x");
+    refused!Date("infinity");
+    refused!SysTime("nonsense");
+    refused!JSONValue("{");
+    refused!TimeOfDay("25:00:00");
+
+    // the message does not carry a whole document with it
+    auto e = collectException!PgException(fromText!int("è".replicate(100_000)));
+    assert(e !is null && e.msg.length < 400, "message too long");
+}
+
+@("a time zone offset can have seconds")
+unittest
+{
+    // what Postgres prints for Europe/Rome before 1866
+    assert(parseTimestamp("1850-01-01 00:00:00+00:49:56")
+           == SysTime(DateTime(1849, 12, 31, 23, 10, 4), UTC()));
+    assert(parseTimestamp("1850-01-01 00:00:00.5-04:56:02")
+           == SysTime(DateTime(1850, 1, 1, 4, 56, 2), 500.msecs, UTC()));
+    assert(parseTimestamp("2026-01-01 00:00:00+05:30")
+           == SysTime(DateTime(2025, 12, 31, 18, 30, 0), UTC()));
+}
+
+@("const and immutable values are bound like mutable ones")
+unittest
+{
+    // seen as another type, a SysTime lost its offset and a Duration its format
+    immutable when = SysTime(DateTime(2026, 1, 1, 12, 0, 0), UTC());
+    assert(toText(when) == "2026-01-01T12:00:00Z", toText(when));
+    const span = 90.minutes;
+    assert(toText(span) == "5400000000 microseconds", toText(span));
+    immutable day = Date(2026, 1, 2);
+    assert(toText(day) == "2026-01-02", toText(day));
+
+    auto q = Query(null, "select $1");
+    const Nullable!int none;
+    q.bind(1, none);
+    assert(q.nulls[0], "a const null was bound as " ~ q.values[0]);
+    immutable some = Nullable!int(7);
+    q.bind(1, some);
+    assert(!q.nulls[0] && q.values[0] == "7");
+    const Nullable!int[] list = [Nullable!int(1), Nullable!int.init];
+    assert(toText(list) == "{1,NULL}", toText(list));
 }
