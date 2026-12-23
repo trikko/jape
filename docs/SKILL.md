@@ -45,6 +45,8 @@ void main()
 
 `dub add jape`. It needs libpq and its headers installed (`libpq-dev`,
 `postgresql-libs`, `brew install libpq`), and dmd or ldc2: gdc does not work.
+Windows x64 is experimental and set up differently: see "Windows" in the
+[README](https://github.com/trikko/jape#windows).
 
 ## Rules
 

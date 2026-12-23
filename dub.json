@@ -10,9 +10,13 @@
 	"targetPath": "bin",
 	"sourcePaths": ["source"],
 	"importPaths": ["source"],
-	"sourceFiles": ["source/jape_pq.c"],
+	"importPaths-posix": ["posix"],
+	"importPaths-windows": ["windows"],
+	"sourceFiles-posix": ["posix/jape_pq.c"],
+	"sourceFiles-windows": ["windows/jape_pq.i"],
 
-	"libs": ["pq"],
+	"libs-posix": ["pq"],
+	"libs-windows": ["libpq"],
 
 	"-ddoxTool": "scod",
 	"-ddoxFilterArgs": ["--min-protection=Public", "--only-documented"],

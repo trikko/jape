@@ -92,8 +92,14 @@ static if (!__traits(compiles, PG_DIAG_SQLSTATE))
  * arithmetic and no runtime probing: against an older libpq the whole chunked
  * path is simply not compiled, the symbol is never referenced, and `stream`
  * falls back to single-row mode on its own.
+ *
+ * On Windows the headers ship with jape and are recent: to link a libpq older
+ * than 17 there, set the version `JapeNoChunkedRows`.
  */
-enum hasChunkedRows = __traits(compiles, LIBPQ_HAS_CHUNK_MODE);
+version (JapeNoChunkedRows)
+    enum hasChunkedRows = false;
+else
+    enum hasChunkedRows = __traits(compiles, LIBPQ_HAS_CHUNK_MODE);
 
 /// Rows per chunk when `stream` is called without an explicit size: single-row mode.
 enum defaultChunkSize = 1;

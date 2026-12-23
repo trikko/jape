@@ -21,7 +21,7 @@ jape (Just Another Postgres Elephant) is a thin, idiomatic PostgreSQL client for
 
 ## Installation & Basic Usage
 
-`dub add jape`. Requires libpq with headers (`apt install libpq-dev`, `pacman -S postgresql-libs`, `brew install libpq`) and dmd or ldc2.
+`dub add jape`. Requires libpq with headers (`apt install libpq-dev`, `pacman -S postgresql-libs`, `brew install libpq`) and dmd or ldc2. Windows x64 is experimental: the headers are included, `libpq.lib` and the dlls are up to you, see https://github.com/trikko/jape#windows.
 
 ```d
 import jape;

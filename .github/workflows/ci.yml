@@ -73,3 +73,54 @@ jobs:
 
       - name: Unit tests (no server)
         run: dub test
+
+  windows-header:
+    name: Windows header is up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Regenerate and compare
+        run: |
+          tools/windows-header.sh
+          git diff --exit-code windows/jape_pq.i
+
+  windows:
+    name: Windows / ${{ matrix.dc }}
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        dc: [dmd-latest, ldc-latest]
+
+    env:
+      JAPE_CONNINFO: host=127.0.0.1 port=55432 user=postgres dbname=postgres
+      JAPE_TEST_CONNINFO: host=127.0.0.1 port=55432 user=postgres dbname=postgres
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.dc }}
+
+      # The runner image ships PostgreSQL 17. The linker also looks in the current directory.
+      - name: Set up libpq and a throwaway server
+        shell: pwsh
+        run: |
+          Copy-Item "$env:PGROOT\lib\libpq.lib" .
+          Copy-Item "$env:PGROOT\lib\libpq.lib" test\integration
+          $env:PGBIN | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          $data = "$env:RUNNER_TEMP\pgdata"
+          & "$env:PGBIN\initdb.exe" -D $data -U postgres -A trust -E UTF8
+          & "$env:PGBIN\pg_ctl.exe" -D $data -l "$env:RUNNER_TEMP\pg.log" -o "-p 55432" -w start
+
+      - name: Build
+        run: dub build
+
+      - name: Unit tests
+        run: dub test
+
+      - name: Integration test
+        working-directory: test/integration
+        run: dub run

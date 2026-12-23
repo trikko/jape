@@ -358,6 +358,26 @@ DFLAGS="-P=-I$(pg_config --includedir) -L-L$(pg_config --libdir)" dub build
 Supported compilers are **dmd** and **ldc2**, which both compile the ImportC
 file. gdc does not work: dub cannot hand it a C source alongside the D ones.
 
+### Windows
+
+Windows x64 support is **experimental**. The headers come with jape, already
+preprocessed, so no C compiler is needed: only `libpq.lib` to link, and
+`libpq.dll` to run, from **libpq 17 or newer**. Both are in any PostgreSQL
+installation, under `lib` and `bin`. The simplest setup is to copy them into a
+`libs` folder of your application, together with the dlls `libpq.dll` depends on
+(`dumpbin /dependents libpq.dll` lists them), and add this to its `dub.json`:
+
+```json
+"lflags-windows": ["/LIBPATH:$PACKAGE_DIR/libs"],
+"copyFiles-windows": ["libs/*.dll"]
+```
+
+`dub build` then puts the dlls next to the executable, which is where Windows
+looks first. If you ship them, ship their licenses too, and keep them updated:
+OpenSSL is usually among them.
+
+To link a libpq older than 17, add `"versions": ["JapeNoChunkedRows"]` as well.
+
 ## Building
 
 ```bash
@@ -441,7 +461,7 @@ docker exec -it pqtest psql -U postgres -c 'drop table if exists notes, users'
 
 ## How ImportC is used here
 
-`source/jape_pq.c` is a single line:
+`posix/jape_pq.c` is a single line:
 
 ```c
 #include <libpq-fe.h>
@@ -453,6 +473,9 @@ prefixed, because module names are global and a bare `pq` could clash with
 another package. `import jape_pq;` gives access to every libpq function, struct
 and enum — including unqualified enum members (`CONNECTION_OK`, `PGRES_TUPLES_OK`) and
 simple object-like macros turned into manifest constants (`PG_DIAG_SQLSTATE`).
+
+On Windows the module is `windows/jape_pq.i` instead: the same header, already
+preprocessed by `tools/windows-header.sh`. CI checks that it is up to date.
 
 ## Design notes
 
@@ -588,7 +611,9 @@ never referenced, the chunk-size argument is ignored, and `stream` uses
 single-row mode. `hasChunkedRows` is public, so your own code can check it too.
 
 Note that this is compile-time compatibility, which is what a source library
-needs: everyone builds against the libpq they have. It is not enough if you
+needs: everyone builds against the libpq they have. The exception is Windows,
+where the header ships with jape and always has the macro: there, the version
+`JapeNoChunkedRows` turns the chunked branch off by hand. It is not enough if you
 ship a *binary* built against libpq 17+ and run it on an older one — that would
 need a `dlsym` lookup instead, which is not done here.
 
